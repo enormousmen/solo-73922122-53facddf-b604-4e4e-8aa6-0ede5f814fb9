@@ -1,0 +1,286 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PFC 环网死锁演练</title>
+<style>
+  :root {
+    --bg: #0f172a; --panel: #1e293b; --panel2: #273449;
+    --line: #334155; --text: #e2e8f0; --muted: #94a3b8;
+    --accent: #38bdf8; --ok: #4ade80; --warn: #fbbf24;
+    --bad: #f87171; --recover: #c084fc;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 20px; background: var(--bg); color: var(--text);
+    font: 14px/1.6 "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  h2 { font-size: 15px; margin: 0 0 10px; color: var(--accent); }
+  .sub { color: var(--muted); margin-bottom: 16px; font-size: 13px; }
+  .grid { display: grid; gap: 14px; grid-template-columns: 1fr 1fr; }
+  .card {
+    background: var(--panel); border: 1px solid var(--line);
+    border-radius: 10px; padding: 14px;
+  }
+  .card.full { grid-column: 1 / -1; }
+  button {
+    background: var(--panel2); color: var(--text); border: 1px solid var(--line);
+    border-radius: 6px; padding: 7px 12px; cursor: pointer; font-size: 13px;
+  }
+  button:hover { border-color: var(--accent); }
+  button.primary { background: #0369a1; border-color: #0ea5e9; }
+  button.danger { background: #7f1d1d; border-color: #ef4444; }
+  button:disabled { opacity: .4; cursor: not-allowed; }
+  input, select {
+    background: var(--panel2); color: var(--text); border: 1px solid var(--line);
+    border-radius: 6px; padding: 6px 8px; font-size: 13px; width: 90px;
+  }
+  label { color: var(--muted); margin-right: 4px; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 8px; }
+  .phase {
+    display: inline-block; padding: 3px 12px; border-radius: 999px;
+    font-weight: 700; font-size: 13px;
+  }
+  .phase.NORMAL { background: rgba(74,222,128,.15); color: var(--ok); }
+  .phase.DEADLOCKED { background: rgba(248,113,113,.15); color: var(--bad); }
+  .phase.RECOVERING { background: rgba(192,132,252,.15); color: var(--recover); }
+  .queues { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+  .queue {
+    background: var(--panel2); border: 1px solid var(--line);
+    border-radius: 8px; padding: 10px; min-height: 150px;
+  }
+  .queue.ext { border-style: dashed; }
+  .queue h3 { margin: 0 0 8px; font-size: 14px; display: flex; justify-content: space-between; }
+  .slot {
+    border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px;
+    margin-bottom: 6px; background: var(--panel); font-size: 12.5px;
+  }
+  .slot.head { border-color: var(--accent); }
+  .slot.blocked { border-color: var(--bad); background: rgba(248,113,113,.08); }
+  .slot .meta { color: var(--muted); font-size: 11px; }
+  .empty-slot { color: var(--muted); font-size: 12px; border: 1px dashed var(--line);
+    border-radius: 6px; padding: 6px 8px; margin-bottom: 6px; text-align: center; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th, td { border-bottom: 1px solid var(--line); padding: 5px 7px; text-align: left; }
+  th { color: var(--muted); font-weight: 600; }
+  .st-queued { color: var(--accent); }
+  .st-delivered { color: var(--ok); }
+  .st-dropped { color: var(--bad); }
+  .st-rejected { color: var(--warn); }
+  #log { max-height: 260px; overflow-y: auto; font-size: 12.5px; }
+  .logline { padding: 3px 0; border-bottom: 1px solid rgba(51,65,85,.5); }
+  .logline .t { color: var(--muted); margin-right: 6px; }
+  .k-deliver { color: var(--ok); } .k-forward { color: var(--accent); }
+  .k-pfc { color: var(--warn); } .k-deadlock, .k-drop { color: var(--bad); }
+  .k-retry { color: var(--warn); } .k-recover, .k-normal { color: var(--recover); }
+  #toast {
+    position: fixed; top: 14px; right: 14px; max-width: 360px; z-index: 99;
+  }
+  .toast-item {
+    background: var(--panel2); border: 1px solid var(--warn);
+    border-radius: 8px; padding: 9px 12px; margin-bottom: 8px; font-size: 13px;
+  }
+  .toast-item.bad { border-color: var(--bad); }
+  .hint { color: var(--muted); font-size: 12px; margin-top: 6px; }
+  .topo { color: var(--muted); font-size: 12.5px; }
+  code { background: var(--panel2); padding: 1px 5px; border-radius: 4px; }
+</style>
+</head>
+<body>
+
+<h1>PFC 环网死锁演练台</h1>
+<div class="sub">
+  拓扑：<code>Q0 → Q1 → Q2 → Q0</code> 三个等容量 FIFO 成环，
+  <code>QX</code> 为环外队列（每 tick 队首直接交付）。
+  规则：最后一跳直接交付；其余跳须等下游有空位；
+  仅三个队首同时等空位（死锁）时可丢一个队首；
+  恢复期拒收环内新帧、先送完解锁前存量帧，环外全程照常。
+</div>
+
+<div class="grid">
+  <div class="card">
+    <h2>控制台</h2>
+    <div class="row">
+      <span class="phase" id="phase">—</span>
+      <span id="tickinfo" class="topo"></span>
+    </div>
+    <div class="row">
+      <button class="primary" id="btn-step">单步推进 ▶</button>
+      <button id="btn-preset">一键预置死锁</button>
+      <button id="btn-reset">重置</button>
+      <label>容量</label><input id="capacity" type="number" min="1" max="10" value="3" style="width:64px">
+    </div>
+    <div class="row">
+      <label>环内投帧</label>
+      <input id="fid" placeholder="帧编号" style="width:90px">
+      <label>跳数</label><input id="hops" type="number" min="1" max="20" value="3" style="width:64px">
+      <label>入队</label>
+      <select id="ringq"><option value="0">Q0</option><option value="1">Q1</option><option value="2">Q2</option></select>
+      <button id="btn-inject-ring">投环内帧</button>
+    </div>
+    <div class="row">
+      <label>环外投帧</label>
+      <input id="xfid" placeholder="帧编号" style="width:90px">
+      <button id="btn-inject-ext">投环外帧</button>
+    </div>
+    <div class="row">
+      <label>死锁丢队首</label>
+      <select id="dropq"><option value="0">Q0</option><option value="1">Q1</option><option value="2">Q2</option></select>
+      <button class="danger" id="btn-drop">丢弃该队队首（仅一帧）</button>
+    </div>
+    <div class="hint" id="rule-hint"></div>
+  </div>
+
+  <div class="card">
+    <h2>队列实况</h2>
+    <div class="queues" id="queues"></div>
+  </div>
+
+  <div class="card full">
+    <h2>帧台账（各帧去向）</h2>
+    <table>
+      <thead><tr>
+        <th>编号</th><th>类型</th><th>初始跳数</th><th>剩余</th>
+        <th>当前位置</th><th>状态</th><th>去向备注</th>
+      </tr></thead>
+      <tbody id="ledger"></tbody>
+    </table>
+  </div>
+
+  <div class="card full">
+    <h2>事件日志</h2>
+    <div id="log"></div>
+  </div>
+</div>
+
+<div id="toast"></div>
+
+<script>
+const PHASE_TEXT = {NORMAL: "正常", DEADLOCKED: "死锁", RECOVERING: "恢复期"};
+let state = null;
+let autoSeq = 1;
+
+async function api(path, payload) {
+  const opt = payload === undefined
+    ? {method: "GET"}
+    : {method: "POST", headers: {"Content-Type": "application/json"},
+       body: JSON.stringify(payload)};
+  const resp = await fetch(path, opt);
+  const data = await resp.json();
+  if (!data.ok) { toast(data.error, true); throw new Error(data.error); }
+  if (data.state) state = data.state;
+  if (data.result && data.result.accepted === false) {
+    toast("帧 " + data.result.fid + " 已退回：" + data.result.reason);
+  }
+  render();
+  return data;
+}
+
+function toast(msg, bad) {
+  const box = document.getElementById("toast");
+  const el = document.createElement("div");
+  el.className = "toast-item" + (bad ? " bad" : "");
+  el.textContent = msg;
+  box.appendChild(el);
+  setTimeout(() => el.remove(), 4000);
+}
+
+function frameSlot(f, isHead, blocked) {
+  const cls = "slot" + (isHead ? " head" : "") + (blocked ? " blocked" : "");
+  return `<div class="${cls}"><b>${f.fid}</b>
+    <span class="meta">剩 ${f.remaining} 跳${blocked ? "｜等下游空位" : ""}</span></div>`;
+}
+
+function emptySlots(n) {
+  let html = "";
+  for (let i = 0; i < n; i++)
+    html += '<div class="empty-slot">空位</div>';
+  return html;
+}
+
+function render() {
+  if (!state) return;
+  document.getElementById("phase").textContent =
+    PHASE_TEXT[state.phase] + " " + state.phase;
+  document.getElementById("phase").className = "phase " + state.phase;
+  document.getElementById("tickinfo").textContent =
+    "tick " + state.tick + "｜容量 " + state.capacity +
+    "｜待排空存量帧 " + state.pre_unlock_remaining.length + " 个：" +
+    (state.pre_unlock_remaining.join(", ") || "无");
+
+  const qEl = document.getElementById("queues");
+  qEl.innerHTML = "";
+  state.ring.forEach(q => {
+    const div = document.createElement("div");
+    div.className = "queue";
+    let slots = q.frames.map((f, i) =>
+      frameSlot(f, i === 0, i === 0 && q.head_blocked)).join("");
+    slots += emptySlots(q.capacity - q.frames.length);
+    div.innerHTML = `<h3><span>${q.name} → ${q.next}</span>
+      <span class="meta">${q.frames.length}/${q.capacity}</span></h3>${slots}`;
+    qEl.appendChild(div);
+  });
+  const x = state.external;
+  const xdiv = document.createElement("div");
+  xdiv.className = "queue ext";
+  xdiv.innerHTML = `<h3><span>${x.name}（环外）</span>
+    <span class="meta">${x.frames.length}/${x.capacity}</span></h3>` +
+    x.frames.map((f, i) => frameSlot(f, i === 0, false)).join("") +
+    emptySlots(x.capacity - x.frames.length);
+  qEl.appendChild(xdiv);
+
+  document.getElementById("btn-drop").disabled = !state.can_drop;
+  const hints = {
+    NORMAL: "正常态：环内帧可入队；点“单步推进”按快照同时转发，每帧每 tick 至多走一跳。",
+    DEADLOCKED: "死锁态：环上冻结。三个队首都在等下游空位，此时才可任选一队丢队首（只丢一帧）。",
+    RECOVERING: "恢复期：环内新帧一律退回重试；解锁前收下的 " +
+      state.pre_unlock_remaining.length + " 个存量帧送完后自动恢复正常入队，环外不受影响。"
+  };
+  document.getElementById("rule-hint").textContent = hints[state.phase];
+
+  document.getElementById("ledger").innerHTML = state.ledger
+    .slice().reverse().map(f => {
+      const pos = f.queue === -1 ? "—" : (f.queue === 3 ? "QX" : "Q" + f.queue);
+      const type = f.hops === 0 ? "环外" : "环内";
+      return `<tr>
+        <td><b>${f.fid}</b></td><td>${type}</td><td>${f.hops || "—"}</td>
+        <td>${f.status === "queued" ? f.remaining : "—"}</td>
+        <td>${pos}</td>
+        <td class="st-${f.status}">${
+          {queued: "排队中", delivered: "已交付", dropped: "已丢弃", rejected: "已退回"}[f.status]
+        }</td>
+        <td>${f.note || ""}</td></tr>`;
+    }).join("");
+
+  document.getElementById("log").innerHTML = state.log
+    .slice().reverse().map(e =>
+      `<div class="logline"><span class="t">t${e.tick}</span>
+       <span class="k-${e.kind}">${e.message}</span></div>`).join("");
+}
+
+document.getElementById("btn-step").onclick = () => api("/api/step", {});
+document.getElementById("btn-preset").onclick = () => api("/api/preset", {});
+document.getElementById("btn-reset").onclick = () =>
+  api("/api/reset", {capacity: Number(document.getElementById("capacity").value) || 3});
+document.getElementById("btn-inject-ring").onclick = () => {
+  const fidEl = document.getElementById("fid");
+  const fid = fidEl.value.trim() || ("F" + autoSeq++);
+  api("/api/inject/ring", {
+    fid, hops: Number(document.getElementById("hops").value),
+    queue: Number(document.getElementById("ringq").value)
+  }).then(() => { fidEl.value = ""; }).catch(() => {});
+};
+document.getElementById("btn-inject-ext").onclick = () => {
+  const el = document.getElementById("xfid");
+  const fid = el.value.trim() || ("X" + autoSeq++);
+  api("/api/inject/external", {fid}).then(() => { el.value = ""; }).catch(() => {});
+};
+document.getElementById("btn-drop").onclick = () =>
+  api("/api/drop", {queue: Number(document.getElementById("dropq").value)});
+
+api("/api/state");
+</script>
+</body>
+</html>

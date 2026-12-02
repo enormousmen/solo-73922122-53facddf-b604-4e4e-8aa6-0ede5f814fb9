@@ -1,0 +1,17 @@
+test_backpressure_visible_in_api (__main__.SmokeTest.test_backpressure_visible_in_api) ... ok
+test_deadlock_drop_and_recovery (__main__.SmokeTest.test_deadlock_drop_and_recovery) ... ok
+test_external_unaffected_throughout (__main__.SmokeTest.test_external_unaffected_throughout) ... ok
+test_inject_and_multi_hop (__main__.SmokeTest.test_inject_and_multi_hop) ... ok
+test_page_and_initial_state (__main__.SmokeTest.test_page_and_initial_state) ... ok
+test_param_validation (__main__.SmokeTest.test_param_validation) ... ok
+test_unlock_while_injecting_over_http (__main__.SmokeTest.test_unlock_while_injecting_over_http) ... ok
+
+----------------------------------------------------------------------
+Ran 7 tests in 0.336s
+
+OK
+
+-- 真实 gunicorn TCP 探测 --
+真实 gunicorn 探测通过 ✔
+
+全部 HTTP/WSGI 冒烟断言通过 ✔
