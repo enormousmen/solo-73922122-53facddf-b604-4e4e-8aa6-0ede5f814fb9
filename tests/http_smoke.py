@@ -158,6 +158,81 @@ class SmokeTest(unittest.TestCase):
         code, _ = self.call("/api/inject/ring",
                             {"fid": "DUP", "hops": 2, "queue": 1})
         self.assertEqual(code, 400)
+        # 非法出口模式被拒且返回 JSON 错误
+        code, data = self.call("/api/reset", {"capacity": 3, "egress_mode": "bond"})
+        self.assertEqual(code, 400)
+        self.assertFalse(data["ok"])
+
+    def test_shared_mode_contention_over_http(self):
+        # 一键载入“Q0 环网 vs QX 保活”共享出口争用样例
+        _, data = self.call("/api/demo/contention", {})
+        st = data["state"]
+        self.assertTrue(data["ok"])
+        self.assertEqual(st["egress_mode"], "shared")
+        self.assertEqual(st["capacity"], 10)
+        self.assertEqual(len(st["ring"][0]["frames"]), 6)
+        self.assertEqual(len(st["external"]["frames"]), 6)
+        # 连推 12 拍：12 帧全部发出；逐拍记录满足每拍≤1 与公平上界
+        sources = []
+        for _ in range(12):
+            _, data = self.call("/api/step", method="POST")
+            st = data["state"]
+            rec = st["egress_trace"][-1]
+            self.assertLessEqual(len(rec["sent"]), 1)
+            if rec["sent"]:
+                sources.append(rec["sent"][0]["name"])
+            q0, qx = rec["q0"], rec["qx"]
+            if q0["state"] == "wait_egress":
+                self.assertLessEqual(q0["waited"], 2)
+            if qx["state"] == "wait_egress":
+                self.assertLessEqual(qx["waited"], 1)
+        self.assertEqual(sources[:6], ["QX", "QX", "Q0", "QX", "QX", "Q0"])
+        self.assertEqual(st["egress_stats"]["0"]["sent"], 6)
+        self.assertEqual(st["egress_stats"]["3"]["sent"], 6)
+        delivered = {f["fid"]: f["status"] for f in st["ledger"]}
+        self.assertTrue(all(delivered[f"R{i}"] == "delivered" for i in range(1, 7)))
+        self.assertTrue(all(delivered[f"K{i}"] == "delivered" for i in range(1, 7)))
+        # 页面 HTML 含共享出口面板与模式选择
+        resp = self.client.get("/")
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn("共享出口逐拍记录".encode(), resp.data)
+        self.assertIn("egress-mode".encode(), resp.data)
+
+    def test_shared_preset_drop_drain_under_qx_flood_over_http(self):
+        _, data = self.call("/api/preset", {"egress_mode": "shared"})
+        st = data["state"]
+        self.assertEqual(st["egress_mode"], "shared")
+        self.assertEqual(st["phase"], "DEADLOCKED")
+        # 死锁拍：Q0 队首在逐拍记录里是等下游空位
+        self.call("/api/inject/external", {"fid": "Kd"})
+        _, data = self.call("/api/step", method="POST")
+        rec = data["state"]["egress_trace"][-1]
+        self.assertEqual(rec["q0"]["state"], "wait_downstream")
+        self.assertEqual(rec["qx"]["state"], "sent")
+        # 丢 Q0 队首解锁
+        _, data = self.call("/api/drop", {"queue": 0})
+        self.assertEqual(data["state"]["phase"], "RECOVERING")
+        n = 0
+        guard = 0
+        while guard < 200:
+            guard += 1
+            n += 1
+            self.call("/api/inject/external", {"fid": f"KS{n}"})
+            self.call("/api/step", method="POST")
+            st = self.call("/api/state")[1]["state"]
+            if st["phase"] == "NORMAL":
+                break
+        self.assertEqual(st["phase"], "NORMAL")
+        # 存量 8 帧交付、A1 丢弃；逐拍记录全程无违规
+        pre = [f for f in st["ledger"] if f["fid"].startswith("A")]
+        self.assertEqual(sum(1 for f in pre if f["status"] == "delivered"), 8)
+        self.assertEqual(sum(1 for f in pre if f["status"] == "dropped"), 1)
+        for r in st["egress_trace"]:
+            self.assertLessEqual(len(r["sent"]), 1)
+            if r["q0"]["state"] == "wait_egress":
+                self.assertLessEqual(r["q0"]["waited"], 2)
+            if r["qx"]["state"] == "wait_egress":
+                self.assertLessEqual(r["qx"]["waited"], 1)
 
 
 def _free_port():
@@ -207,6 +282,18 @@ def test_real_gunicorn():
         assert r["accepted"] is False  # 恢复期退回
         r = post("/api/inject/external", {"fid": "HX1"})["result"]
         assert r["accepted"] is True
+
+        # 共享出口模式：争用样例 + 单步，逐拍记录每拍至多一发
+        cd = post("/api/demo/contention", {})
+        assert cd["ok"] and cd["state"]["egress_mode"] == "shared"
+        st = post("/api/step", {})["state"]
+        rec = st["egress_trace"][-1]
+        assert len(rec["sent"]) == 1
+        assert rec["sent"][0]["name"] in ("Q0", "QX")
+        page = urllib.request.urlopen(
+            urllib.request.Request(base + "/", headers={"Connection": "close"}),
+            timeout=5).read().decode()
+        assert "共享出口逐拍记录" in page
     finally:
         try:
             if hasattr(os, "killpg"):

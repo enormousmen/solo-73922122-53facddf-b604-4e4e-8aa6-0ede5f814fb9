@@ -3,12 +3,17 @@
 
 API：
   GET  /api/state                当前完整状态
-  POST /api/reset                重置（可选 capacity）
-  POST /api/preset               一键预置三环死锁
+  POST /api/reset                重置（可选 capacity、egress_mode）
+  POST /api/preset               一键预置三环死锁（可选 egress_mode）
+  POST /api/demo/contention      载入“Q0 环网 vs QX 保活”共享出口争用样例
   POST /api/step                 单步推进
   POST /api/inject/ring          环内投帧 {fid, hops, queue}
   POST /api/inject/external      环外投帧 {fid}
   POST /api/drop                 死锁态丢队首 {queue}
+
+egress_mode 取值：
+  independent  独立出口（原规则，Q0/QX 每拍各可发一帧）
+  shared       共享物理出口（Q0/QX 每拍合计至多一帧，带公平上限仲裁）
 """
 
 from __future__ import annotations
@@ -17,7 +22,7 @@ import threading
 
 from flask import Flask, jsonify, render_template, request
 
-from .engine import PfcEngine, EngineError, RING_SIZE
+from .engine import PfcEngine, EngineError, RING_SIZE, EGRESS_MODES
 
 
 def create_app() -> Flask:
@@ -44,6 +49,17 @@ def create_app() -> Flask:
             raise EngineError(f"参数 {name} 不能大于 {maximum}")
         return val
 
+    def body_mode() -> str | None:
+        """从 JSON body 读取可选 egress_mode 并校验。"""
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict) or "egress_mode" not in data:
+            return None
+        mode = str(data.get("egress_mode") or "").strip()
+        if mode not in EGRESS_MODES:
+            raise EngineError(
+                f"egress_mode 必须是 {EGRESS_MODES[0]} 或 {EGRESS_MODES[1]}")
+        return mode
+
     @app.get("/")
     def index():
         return render_template("index.html", ring_size=RING_SIZE)
@@ -60,14 +76,27 @@ def create_app() -> Flask:
                 capacity = None
                 if request.is_json and "capacity" in request.json:
                     capacity = body_int("capacity", minimum=1, maximum=10)
-                return jsonify({"ok": True, "state": engine.reset(capacity)})
+                mode = body_mode()
+                return jsonify({"ok": True,
+                                "state": engine.reset(capacity, mode)})
         except EngineError as exc:
             return err(exc)
 
     @app.post("/api/preset")
     def preset():
+        try:
+            with lock:
+                mode = body_mode()
+                return jsonify({"ok": True,
+                                "state": engine.preset_deadlock(mode)})
+        except EngineError as exc:
+            return err(exc)
+
+    @app.post("/api/demo/contention")
+    def demo_contention():
         with lock:
-            return jsonify({"ok": True, "state": engine.preset_deadlock()})
+            return jsonify({"ok": True,
+                            "state": engine.load_contention_scenario()})
 
     @app.post("/api/step")
     def step():

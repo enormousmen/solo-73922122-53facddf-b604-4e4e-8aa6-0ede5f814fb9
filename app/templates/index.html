@@ -75,6 +75,7 @@
   .k-deliver { color: var(--ok); } .k-forward { color: var(--accent); }
   .k-pfc { color: var(--warn); } .k-deadlock, .k-drop { color: var(--bad); }
   .k-retry { color: var(--warn); } .k-recover, .k-normal { color: var(--recover); }
+  .k-egress { color: #2dd4bf; }
   #toast {
     position: fixed; top: 14px; right: 14px; max-width: 360px; z-index: 99;
   }
@@ -86,17 +87,42 @@
   .hint { color: var(--muted); font-size: 12px; margin-top: 6px; }
   .topo { color: var(--muted); font-size: 12.5px; }
   code { background: var(--panel2); padding: 1px 5px; border-radius: 4px; }
+  select.wide { width: auto; min-width: 380px; max-width: 100%; }
+  .mode-badge {
+    display: inline-block; padding: 2px 10px; border-radius: 999px;
+    font-size: 12px; font-weight: 700; border: 1px solid var(--line);
+  }
+  .mode-badge.shared { background: rgba(45,212,191,.14); color: #2dd4bf; border-color: #0f766e; }
+  .mode-badge.independent { background: rgba(148,163,184,.12); color: var(--muted); }
+  .egress-stats { font-size: 12.5px; color: var(--muted); margin: 6px 0 10px; }
+  .egress-stats b { color: var(--text); }
+  #egress-trace { max-height: 340px; overflow-y: auto; }
+  table.egress-table th, table.egress-table td { vertical-align: top; }
+  .badge {
+    display: inline-block; padding: 1px 8px; border-radius: 999px;
+    font-size: 11.5px; font-weight: 700; white-space: nowrap;
+  }
+  .badge.sent-q0 { background: rgba(56,189,248,.18); color: var(--accent); }
+  .badge.sent-qx { background: rgba(45,212,191,.18); color: #2dd4bf; }
+  .badge.wait-egress { background: rgba(251,191,36,.15); color: var(--warn); }
+  .badge.wait-down { background: rgba(248,113,113,.16); color: var(--bad); }
+  .badge.empty { background: rgba(148,163,184,.12); color: var(--muted); }
+  .cell-sub { color: var(--muted); font-size: 11px; margin-top: 2px; }
+  .slot.wait-egress-head { border-color: var(--warn); background: rgba(251,191,36,.08); }
 </style>
 </head>
 <body>
 
-<h1>PFC 环网死锁演练台</h1>
+<h1>PFC 环网死锁演练台 · 共享出口争用</h1>
 <div class="sub">
   拓扑：<code>Q0 → Q1 → Q2 → Q0</code> 三个等容量 FIFO 成环，
-  <code>QX</code> 为环外队列（每 tick 队首直接交付）。
-  规则：最后一跳直接交付；其余跳须等下游有空位；
-  仅三个队首同时等空位（死锁）时可丢一个队首；
-  恢复期拒收环内新帧、先送完解锁前存量帧，环外全程照常。
+  <code>QX</code> 为保活帧队列。开局可选两种出口模式：
+  <b>独立出口</b>（Q0/QX 各走各的，每拍各发一帧，原规则）或
+  <b>共享物理出口</b>（Q0 环网业务与 QX 保活共用一个出口，
+  <b>每拍合计至多一发</b>，按拍初状态仲裁；Q0 沿用原背压规则、最后一跳也占出口，
+  QX 有帧即可发；QX 最多空等 1 拍、Q0 最多 2 拍，有可发队首出口不空转）。
+  仅三个环内队首都等下游空位才算 PFC 死锁；丢一帧解锁后按实际交付扣减存量，
+  持续投 QX 也要送完剩余存量。
 </div>
 
 <div class="grid">
@@ -104,12 +130,21 @@
     <h2>控制台</h2>
     <div class="row">
       <span class="phase" id="phase">—</span>
+      <span class="mode-badge independent" id="modeinfo">出口模式 —</span>
       <span id="tickinfo" class="topo"></span>
+    </div>
+    <div class="row">
+      <label>出口模式（开局选择）</label>
+      <select id="egress-mode" class="wide">
+        <option value="shared">共享物理出口：Q0 环网 + QX 保活共用，每拍合计 ≤1 帧</option>
+        <option value="independent" selected>独立出口：Q0/QX 各用各的（原规则）</option>
+      </select>
+      <button id="btn-contention">载入两队争用样例</button>
     </div>
     <div class="row">
       <button class="primary" id="btn-step">单步推进 ▶</button>
       <button id="btn-preset">一键预置死锁</button>
-      <button id="btn-reset">重置</button>
+      <button id="btn-reset">重置 / 按所选模式开局</button>
       <label>容量</label><input id="capacity" type="number" min="1" max="10" value="3" style="width:64px">
     </div>
     <div class="row">
@@ -139,11 +174,30 @@
   </div>
 
   <div class="card full">
+    <h2>共享出口逐拍记录（Q0 环网业务 ↔ QX 保活帧）</h2>
+    <div class="egress-stats" id="egress-stats"></div>
+    <div id="egress-trace">
+      <table class="egress-table">
+        <thead><tr>
+          <th style="width:56px">拍</th>
+          <th style="width:300px">本拍出口发出（帧号 · 来源 · 动作 · 空等）</th>
+          <th>Q0 队首判定（等出口 / 等下游空位）</th>
+          <th>QX 队首判定（等出口 / 发出）</th>
+        </tr></thead>
+        <tbody id="egress-rows"></tbody>
+      </table>
+    </div>
+    <div class="hint">判定一律取拍初快照：红色“等下游空位”是 PFC 背压（三个环内队首都这样才算死锁）；
+      黄色“等出口”是共享仲裁没轮到；同一队首连续可发时 QX 至多空等 1 拍、Q0 至多 2 拍。
+      最新拍在最上面。</div>
+  </div>
+
+  <div class="card full">
     <h2>帧台账（各帧去向）</h2>
     <table>
       <thead><tr>
         <th>编号</th><th>类型</th><th>初始跳数</th><th>剩余</th>
-        <th>当前位置</th><th>状态</th><th>去向备注</th>
+        <th>当前位置</th><th>出口空等(拍)</th><th>状态</th><th>去向备注</th>
       </tr></thead>
       <tbody id="ledger"></tbody>
     </table>
@@ -187,10 +241,14 @@ function toast(msg, bad) {
   setTimeout(() => el.remove(), 4000);
 }
 
-function frameSlot(f, isHead, blocked) {
-  const cls = "slot" + (isHead ? " head" : "") + (blocked ? " blocked" : "");
+function frameSlot(f, isHead, blocked, egressWaitN) {
+  const cls = "slot" + (isHead ? " head" : "") + (blocked ? " blocked" : "")
+    + (egressWaitN > 0 ? " wait-egress-head" : "");
+  let meta = `剩 ${f.remaining} 跳`;
+  if (blocked) meta += "｜等下游空位";
+  else if (egressWaitN > 0) meta += `｜等出口 ${egressWaitN} 拍`;
   return `<div class="${cls}"><b>${f.fid}</b>
-    <span class="meta">剩 ${f.remaining} 跳${blocked ? "｜等下游空位" : ""}</span></div>`;
+    <span class="meta">${meta}</span></div>`;
 }
 
 function emptySlots(n) {
@@ -198,6 +256,68 @@ function emptySlots(n) {
   for (let i = 0; i < n; i++)
     html += '<div class="empty-slot">空位</div>';
   return html;
+}
+
+function egressHeadCell(v, who) {
+  if (!v || v.state === "empty")
+    return '<span class="badge empty">无队首</span>';
+  if (v.state === "sent") {
+    const cls = who === "q0" ? "sent-q0" : "sent-qx";
+    const act = v.action === "deliver" ? "最后一跳交付"
+      : v.action === "forward" ? "转发下游" : "保活交付";
+    return `<span class="badge ${cls}">已发出 ${v.fid}（${act}）</span>`
+      + (v.waited > 0 ? `<div class="cell-sub">发出前空等 ${v.waited} 拍</div>` : "");
+  }
+  if (v.state === "wait_egress")
+    return `<span class="badge wait-egress">${v.fid} 等出口${v.waited ? `（已空等 ${v.waited} 拍）` : ""}</span>`
+      + `<div class="cell-sub">${v.reason || "共享仲裁未获出口"}</div>`;
+  if (v.state === "wait_downstream")
+    return `<span class="badge wait-down">${v.fid} 等下游空位</span>`
+      + `<div class="cell-sub">${v.reason || "PFC 背压，不是出口争用"}</div>`;
+  return escapeHtml(v.state);
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, c =>
+    ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
+}
+
+function renderEgress() {
+  const mode = state.egress_mode || "independent";
+  const badge = document.getElementById("modeinfo");
+  badge.textContent = mode === "shared"
+    ? "当前：共享物理出口（Q0+QX 每拍 ≤1 帧）"
+    : "当前：独立出口（Q0/QX 各发各的）";
+  badge.className = "mode-badge " + mode;
+
+  const st = state.egress_stats || {};
+  const s0 = st["0"] || {sent: 0, wait_sum: 0, wait_max: 0};
+  const sx = st["3"] || {sent: 0, wait_sum: 0, wait_max: 0};
+  const avg = s => s.sent ? (s.wait_sum / s.sent).toFixed(2) : "—";
+  document.getElementById("egress-stats").innerHTML =
+    (mode === "shared"
+      ? "公平规则：保活 QX 常规优先，<b>QX 队首最多空等 1 拍、Q0 最多 2 拍</b>，触顶强制发送；"
+      : "独立模式无出口争用，Q0 与 QX 同拍各可发一帧；")
+    + `本会话出口统计：<b>Q0</b> 发出 ${s0.sent} 帧，平均空等 ${avg(s0)} 拍、最大 ${s0.wait_max} 拍；`
+    + `<b style="color:#2dd4bf">QX</b> 发出 ${sx.sent} 帧，平均空等 ${avg(sx)} 拍、最大 ${sx.wait_max} 拍。`;
+
+  const rows = (state.egress_trace || []).slice().reverse().map(r => {
+    const sent = (r.sent || []).map(s => {
+      const cls = s.queue === 0 ? "sent-q0" : "sent-qx";
+      const act = s.action === "deliver" ? "末跳交付"
+        : s.action === "forward" ? "转发 Q1" : "保活";
+      const wait = s.wait > 0 ? `｜空等 ${s.wait} 拍` : "";
+      return `<span class="badge ${cls}">${escapeHtml(s.fid)} · ${s.name} · ${act}${wait}</span>`;
+    }).join(" ");
+    return `<tr>
+      <td><span class="t">t${r.tick}</span></td>
+      <td>${sent || '<span class="badge empty">本拍无发出（出口空转）</span>'}</td>
+      <td>${egressHeadCell(r.q0, "q0")}</td>
+      <td>${egressHeadCell(r.qx, "qx")}</td>
+    </tr>`;
+  }).join("");
+  document.getElementById("egress-rows").innerHTML = rows
+    || '<tr><td colspan="4" class="hint">还没有推进记录：选择出口模式并开局后，点“单步推进”即可逐拍查看。</td></tr>';
 }
 
 function render() {
@@ -210,60 +330,95 @@ function render() {
     "｜待排空存量帧 " + state.pre_unlock_remaining.length + " 个：" +
     (state.pre_unlock_remaining.join(", ") || "无");
 
+  // 队列卡片上的“等出口 N 拍”只认最近一拍逐拍记录里、且仍是当前队首的
+  // 落选队首（落选队首本拍不会离开原位），避免新 promoted 队首携带旧计数。
+  const trace = state.egress_trace || [];
+  const lastRec = trace.length ? trace[trace.length - 1] : null;
+  const headEgressWait = (view, headFid) =>
+    (lastRec && view && view.state === "wait_egress"
+      && headFid && view.fid === headFid) ? view.waited : 0;
+
   const qEl = document.getElementById("queues");
   qEl.innerHTML = "";
   state.ring.forEach(q => {
     const div = document.createElement("div");
     div.className = "queue";
+    const headFid = q.frames.length ? q.frames[0].fid : null;
+    const q0Wait = q.index === 0 ? headEgressWait(lastRec && lastRec.q0, headFid) : 0;
     let slots = q.frames.map((f, i) =>
-      frameSlot(f, i === 0, i === 0 && q.head_blocked)).join("");
+      frameSlot(f, i === 0, i === 0 && q.head_blocked, i === 0 ? q0Wait : 0)).join("");
     slots += emptySlots(q.capacity - q.frames.length);
     div.innerHTML = `<h3><span>${q.name} → ${q.next}</span>
       <span class="meta">${q.frames.length}/${q.capacity}</span></h3>${slots}`;
     qEl.appendChild(div);
   });
   const x = state.external;
+  const xHeadFid = x.frames.length ? x.frames[0].fid : null;
+  const qxWait = headEgressWait(lastRec && lastRec.qx, xHeadFid);
   const xdiv = document.createElement("div");
   xdiv.className = "queue ext";
-  xdiv.innerHTML = `<h3><span>${x.name}（环外）</span>
+  xdiv.innerHTML = `<h3><span>${x.name}（保活/环外）</span>
     <span class="meta">${x.frames.length}/${x.capacity}</span></h3>` +
-    x.frames.map((f, i) => frameSlot(f, i === 0, false)).join("") +
+    x.frames.map((f, i) =>
+      frameSlot(f, i === 0, false, i === 0 ? qxWait : 0)).join("") +
     emptySlots(x.capacity - x.frames.length);
   qEl.appendChild(xdiv);
 
+  renderEgress();
+
   document.getElementById("btn-drop").disabled = !state.can_drop;
+  const modeTxt = state.egress_mode === "shared"
+    ? "共享出口模式：Q0 与 QX 每拍合计至多发出一帧；Q0 可发与否仍按原背压规则判定"
+      + "（最后一跳也占出口），仲裁公平上界 QX≤1 拍、Q0≤2 拍。"
+    : "独立出口模式（原规则）：Q0 环网发送与 QX 保活发送各占各的出口，同拍可各发一帧；"
+      + "想演练争用请在上方选择“共享物理出口”后重置/预置。";
   const hints = {
-    NORMAL: "正常态：环内帧可入队；点“单步推进”按快照同时转发，每帧每 tick 至多走一跳。",
-    DEADLOCKED: "死锁态：环上冻结。三个队首都在等下游空位，此时才可任选一队丢队首（只丢一帧）。",
+    NORMAL: modeTxt + " 正常态：环内帧可入队；点“单步推进”按快照同时转发，每帧每 tick 至多走一跳。",
+    DEADLOCKED: "死锁态：三个环内队首都在等下游空位，环上冻结（Q0 等的是下游空位而非出口）；"
+      + "此时才可任选一队丢队首（只丢一帧）。",
     RECOVERING: "恢复期：环内新帧一律退回重试；解锁前收下的 " +
-      state.pre_unlock_remaining.length + " 个存量帧送完后自动恢复正常入队，环外不受影响。"
+      state.pre_unlock_remaining.length + " 个存量帧按实际交付逐帧扣减、送完后自动恢复正常入队；"
+      + "持续向 QX 投保活帧也不会挡住排空（公平上限保证 Q0 拿到出口）。"
   };
   document.getElementById("rule-hint").textContent = hints[state.phase];
 
   document.getElementById("ledger").innerHTML = state.ledger
     .slice().reverse().map(f => {
       const pos = f.queue === -1 ? "—" : (f.queue === 3 ? "QX" : "Q" + f.queue);
-      const type = f.hops === 0 ? "环外" : "环内";
+      const type = f.hops === 0 ? "环外保活" : "环内";
+      const waitCell = (f.egress_wait === null || f.egress_wait === undefined)
+        ? "—" : f.egress_wait;
       return `<tr>
-        <td><b>${f.fid}</b></td><td>${type}</td><td>${f.hops || "—"}</td>
+        <td><b>${escapeHtml(f.fid)}</b></td><td>${type}</td><td>${f.hops || "—"}</td>
         <td>${f.status === "queued" ? f.remaining : "—"}</td>
-        <td>${pos}</td>
+        <td>${pos}</td><td>${waitCell}</td>
         <td class="st-${f.status}">${
           {queued: "排队中", delivered: "已交付", dropped: "已丢弃", rejected: "已退回"}[f.status]
         }</td>
-        <td>${f.note || ""}</td></tr>`;
+        <td>${escapeHtml(f.note || "")}</td></tr>`;
     }).join("");
 
   document.getElementById("log").innerHTML = state.log
     .slice().reverse().map(e =>
       `<div class="logline"><span class="t">t${e.tick}</span>
-       <span class="k-${e.kind}">${e.message}</span></div>`).join("");
+       <span class="k-${e.kind}">${escapeHtml(e.message)}</span></div>`).join("");
 }
 
+const modeEl = document.getElementById("egress-mode");
+
 document.getElementById("btn-step").onclick = () => api("/api/step", {});
-document.getElementById("btn-preset").onclick = () => api("/api/preset", {});
+document.getElementById("btn-preset").onclick = () =>
+  api("/api/preset", {egress_mode: modeEl.value})
+    .then(d => { modeEl.value = d.state.egress_mode; }).catch(() => {});
 document.getElementById("btn-reset").onclick = () =>
-  api("/api/reset", {capacity: Number(document.getElementById("capacity").value) || 3});
+  api("/api/reset", {
+    capacity: Number(document.getElementById("capacity").value) || 3,
+    egress_mode: modeEl.value
+  }).then(d => { modeEl.value = d.state.egress_mode; }).catch(() => {});
+document.getElementById("btn-contention").onclick = () =>
+  api("/api/demo/contention", {})
+    .then(d => { modeEl.value = d.state.egress_mode; })
+    .catch(() => {});
 document.getElementById("btn-inject-ring").onclick = () => {
   const fidEl = document.getElementById("fid");
   const fid = fidEl.value.trim() || ("F" + autoSeq++);
@@ -280,7 +435,9 @@ document.getElementById("btn-inject-ext").onclick = () => {
 document.getElementById("btn-drop").onclick = () =>
   api("/api/drop", {queue: Number(document.getElementById("dropq").value)});
 
-api("/api/state");
+api("/api/state").then(d => {
+  if (d && d.state && d.state.egress_mode) modeEl.value = d.state.egress_mode;
+}).catch(() => {});
 </script>
 </body>
 </html>

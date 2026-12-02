@@ -4,10 +4,12 @@ test_external_unaffected_throughout (__main__.SmokeTest.test_external_unaffected
 test_inject_and_multi_hop (__main__.SmokeTest.test_inject_and_multi_hop) ... ok
 test_page_and_initial_state (__main__.SmokeTest.test_page_and_initial_state) ... ok
 test_param_validation (__main__.SmokeTest.test_param_validation) ... ok
+test_shared_mode_contention_over_http (__main__.SmokeTest.test_shared_mode_contention_over_http) ... ok
+test_shared_preset_drop_drain_under_qx_flood_over_http (__main__.SmokeTest.test_shared_preset_drop_drain_under_qx_flood_over_http) ... ok
 test_unlock_while_injecting_over_http (__main__.SmokeTest.test_unlock_while_injecting_over_http) ... ok
 
 ----------------------------------------------------------------------
-Ran 7 tests in 0.336s
+Ran 9 tests in 1.091s
 
 OK
 
